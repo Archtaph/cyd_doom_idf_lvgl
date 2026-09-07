@@ -1,0 +1,10 @@
+# File   : partitions.csv
+# Author : Daniel Fridman (Schermaiolo)
+
+# 4 MiB flash layout for the no-PSRAM CYD Doom build.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+phy_init, data, phy,     0xe000,   0x1000,
+factory,  app,  factory, 0x10000,  0x100000,
+sram,     data, 0x40,    0x110000, 0x8000,
+wad,      data, 0x41,    0x118000, 0x2e8000,

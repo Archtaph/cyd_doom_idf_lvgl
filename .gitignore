@@ -1,0 +1,21 @@
+# File   : .gitignore
+# Author : Daniel Fridman (Schermaiolo)
+
+# ESP-IDF generated output
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# Generated WAD image flashed into the dedicated data partition
+doom1_cyd.wad
+
+# Local notes / editor files
+TODOLIST.txt
+.vscode/
+.idea/
+.DS_Store
+
+# Python cache files
+__pycache__/
+*.py[cod]

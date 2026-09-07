@@ -1,0 +1,5 @@
+# File   : idf_component.yml
+# Author : Daniel Fridman (Schermaiolo)
+
+dependencies:
+  lvgl/lvgl: "==9.5.0"

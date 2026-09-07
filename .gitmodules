@@ -1,0 +1,6 @@
+# File   : .gitmodules
+# Author : Daniel Fridman (Schermaiolo)
+
+[submodule "third_party/gbadoom"]
+	path = third_party/gbadoom
+	url = https://github.com/doomhack/GBADoom.git
