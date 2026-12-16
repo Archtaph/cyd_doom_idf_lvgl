@@ -249,3 +249,34 @@
 #ifndef BOARD_BUTTON_MENU_REPEAT_MS
 #define BOARD_BUTTON_MENU_REPEAT_MS      180U
 #endif
+
+/*
+ * Hold-state hysteresis, unclassified drift tolerance, and menu chord hold:
+ *   - While a button is stably held, widen its ADC acceptance window without
+ *     encroaching on NONE (0..300) or adjacent measured chord levels.
+ *   - GREEN's upper hysteresis stays below measured GREEN+RED (2400..2500);
+ *     short GREEN->GREEN+RED drift (< MENU_HOLD_MS) is additionally absorbed
+ *     by the gesture state machine so right-turn stays uninterrupted.
+ *   - Transient UNCLASSIFIED readings during a hold do not drop to NONE until
+ *     UNCLASSIFIED_HOLD_MS elapses (explicit NONE releases immediately).
+ *   - GREEN+RED toggles the menu only after holding >= MENU_HOLD_MS (400ms).
+ */
+#ifndef BOARD_BUTTON_ADC_HOLD_HYST
+#define BOARD_BUTTON_ADC_HOLD_HYST            50
+#endif
+
+#ifndef BOARD_BUTTON_ADC_GREEN_HOLD_HYST
+#define BOARD_BUTTON_ADC_GREEN_HOLD_HYST      20
+#endif
+
+#ifndef BOARD_BUTTON_ADC_GREEN_RED_HOLD_HYST
+#define BOARD_BUTTON_ADC_GREEN_RED_HOLD_HYST  15
+#endif
+
+#ifndef BOARD_BUTTON_UNCLASSIFIED_HOLD_MS
+#define BOARD_BUTTON_UNCLASSIFIED_HOLD_MS     500U
+#endif
+
+#ifndef BOARD_BUTTON_MENU_HOLD_MS
+#define BOARD_BUTTON_MENU_HOLD_MS             400U
+#endif

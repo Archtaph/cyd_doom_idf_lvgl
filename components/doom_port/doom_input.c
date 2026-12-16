@@ -9,29 +9,33 @@
  *     VCC -> ESP32 3V3
  *     SIG -> ESP32 GPIO4 (ADC2_CH0; Wi-Fi is unused so ADC2 has no conflict)
  *
+ *   Physical layout on board (left -> center -> right):
+ *     Left = Red, Center = Yellow, Right = Green
+ *
  *   Gameplay controls:
- *     Green               : Turn left  (KEYD_LEFT)
- *     Red                 : Turn right (KEYD_RIGHT)
- *     Yellow (short press): Toggle move forward (KEYD_UP)
- *     Yellow (long press) : Fire while held     (KEYD_B)
- *     Green + Red         : Open door / Use     (KEYD_A)
- *     Yellow + Green      : Menu                (KEYD_START)
- *     Yellow + Red        : Cycle weapon up     (KEYD_A + KEYD_R)
+ *     Red (left)              : Turn left  (KEYD_LEFT)
+ *     Green (right)           : Turn right (KEYD_RIGHT)
+ *     Yellow (center short)   : Toggle move forward (KEYD_UP)
+ *     Yellow (center long)    : Fire while held     (KEYD_B)
+ *     Yellow + Red (C+L)      : Open door / Use     (KEYD_A)
+ *     Yellow + Green (C+R)    : Cycle weapon up     (KEYD_A + KEYD_R)
+ *     Green + Red (R+L >=400ms): Open menu          (KEYD_START)
  *
  *   Menu controls (when _g->menuactive || _g->messageToPrint):
- *     Green               : Cursor up           (KEYD_UP, with auto-repeat)
- *     Red                 : Cursor down         (KEYD_DOWN, with auto-repeat)
- *     Yellow              : Confirm / Enter     (KEYD_A)
- *     Yellow + Green      : Close menu          (KEYD_START)
- *     Green + Red         : Back to parent menu (KEYD_B)
+ *     Red (left)              : Cursor up           (KEYD_UP, with auto-repeat)
+ *     Green (right)           : Cursor down         (KEYD_DOWN, with auto-repeat)
+ *     Yellow (center)         : Confirm / Enter     (KEYD_A)
+ *     Green + Red (short)     : Back to parent menu (KEYD_B)
+ *     Green + Red (>=400ms)   : Close menu          (KEYD_START)
  *
  *   Notes:
  *     - All 7 threshold windows (idle, 3 single-press, 3 two-button chords)
  *       in board_config.h are calibrated from hardware measurements; values
  *       >= 2701 (including pressing all 3 buttons) are unclassified.
- *     - Green alone (~2300) and Green+Red (~2400..2500) are close in voltage,
- *       so misclassification between GREEN and GREEN_RED may occur depending
- *       on noise or press stability.
+ *     - Green alone (~2300) and Green+Red (~2400..2500) are close in voltage.
+ *       Hold-state hysteresis, unclassified drift tolerance, and the 400ms
+ *       hold requirement on Green+Red prevent accidental turn dropouts or
+ *       spurious menu opens while keeping Yellow+Red / Yellow+Green immediate.
  *     - Any level outside all configured windows is reported over serial as an
  *       unclassified level for diagnostics/re-calibration.
  */
@@ -95,6 +99,10 @@ static uint32_t s_pulse_until_ms;
 static bool s_forward_toggle;
 static bool s_wait_all_release;
 static bool s_use_chord_active;
+
+static bool s_menu_chord_active;
+static uint32_t s_menu_chord_start_ms;
+static bool s_menu_chord_from_menu;
 
 static uint8_t s_single_btn;
 static uint32_t s_single_start_ms;
@@ -171,6 +179,13 @@ static void clear_single_gesture(void)
     s_turn_hold_fired = false;
     s_menu_repeat_fired = false;
     s_menu_last_repeat_ms = 0;
+}
+
+static void clear_menu_chord(void)
+{
+    s_menu_chord_active = false;
+    s_menu_chord_start_ms = 0U;
+    s_menu_chord_from_menu = false;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -323,17 +338,126 @@ bool doom_input_classify_adc(int adc_raw, uint8_t *out_mask)
     return matched;
 }
 
+static bool in_hysteresis_window(
+    int raw,
+    int min_v,
+    int max_v,
+    int low_margin,
+    int high_margin)
+{
+    if (min_v < 0 || max_v < min_v) {
+        return false;
+    }
+
+    int lo = min_v - low_margin;
+    const int hi = max_v + high_margin;
+
+    /* Never let a held-button hysteresis window encroach on explicit NONE. */
+    if (BOARD_BUTTON_ADC_NONE_MIN >= 0 &&
+        BOARD_BUTTON_ADC_NONE_MAX >= BOARD_BUTTON_ADC_NONE_MIN &&
+        lo <= BOARD_BUTTON_ADC_NONE_MAX) {
+        lo = BOARD_BUTTON_ADC_NONE_MAX + 1;
+    }
+
+    return (raw >= lo) && (raw <= hi);
+}
+
+static bool classify_adc_with_hysteresis(
+    int adc_raw,
+    uint8_t held_mask,
+    uint8_t *out_mask)
+{
+    /* Explicit release (NONE window) always wins immediately. */
+    if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_NONE_MIN, BOARD_BUTTON_ADC_NONE_MAX)) {
+        if (out_mask != NULL) {
+            *out_mask = 0U;
+        }
+        return true;
+    }
+
+    switch (held_mask & DOOM_BTN_MASK_VALID) {
+        case DOOM_BTN_RED:
+            if (in_hysteresis_window(
+                    adc_raw,
+                    BOARD_BUTTON_ADC_RED_MIN,
+                    BOARD_BUTTON_ADC_RED_MAX,
+                    0,
+                    BOARD_BUTTON_ADC_HOLD_HYST)) {
+                if (out_mask != NULL) {
+                    *out_mask = DOOM_BTN_RED;
+                }
+                return true;
+            }
+            break;
+
+        case DOOM_BTN_YELLOW:
+            if (in_hysteresis_window(
+                    adc_raw,
+                    BOARD_BUTTON_ADC_YELLOW_MIN,
+                    BOARD_BUTTON_ADC_YELLOW_MAX,
+                    BOARD_BUTTON_ADC_HOLD_HYST,
+                    BOARD_BUTTON_ADC_HOLD_HYST)) {
+                if (out_mask != NULL) {
+                    *out_mask = DOOM_BTN_YELLOW;
+                }
+                return true;
+            }
+            break;
+
+        case DOOM_BTN_GREEN:
+            if (in_hysteresis_window(
+                    adc_raw,
+                    BOARD_BUTTON_ADC_GREEN_MIN,
+                    BOARD_BUTTON_ADC_GREEN_MAX,
+                    BOARD_BUTTON_ADC_HOLD_HYST,
+                    BOARD_BUTTON_ADC_GREEN_HOLD_HYST)) {
+                if (out_mask != NULL) {
+                    *out_mask = DOOM_BTN_GREEN;
+                }
+                return true;
+            }
+            break;
+
+        case (DOOM_BTN_GREEN | DOOM_BTN_RED):
+            if (in_hysteresis_window(
+                    adc_raw,
+                    BOARD_BUTTON_ADC_GREEN_RED_MIN,
+                    BOARD_BUTTON_ADC_GREEN_RED_MAX,
+                    BOARD_BUTTON_ADC_GREEN_RED_HOLD_HYST,
+                    BOARD_BUTTON_ADC_GREEN_RED_HOLD_HYST)) {
+                if (out_mask != NULL) {
+                    *out_mask = (uint8_t)(DOOM_BTN_GREEN | DOOM_BTN_RED);
+                }
+                return true;
+            }
+            break;
+
+        default:
+            break;
+    }
+
+    return doom_input_classify_adc(adc_raw, out_mask);
+}
+
 /*
  * Whole-state debouncer for resistor-ladder analog levels:
  *   - Requires the same classified state to persist across both
  *     BOARD_BUTTON_DEBOUNCE_SAMPLES consecutive polls and
  *     BOARD_BUTTON_DEBOUNCE_MS elapsed milliseconds before committing.
- *   - Transient unclassified levels during press/release edges are ignored
- *     until they persist past debounce, at which point the stable state falls
- *     back safely to NONE (0) so no button remains stuck held.
+ *   - While a button is stably held, transient unclassified levels are held
+ *     through for up to BOARD_BUTTON_UNCLASSIFIED_HOLD_MS so brief ADC drift
+ *     does not interrupt turning, firing, or forward-toggle presses. Explicit
+ *     NONE or another valid button still commits after normal debounce.
  */
-static uint8_t debounce_state(uint8_t raw_state, uint32_t now_ms)
+static uint8_t debounce_state(
+    uint8_t raw_state,
+    uint32_t now_ms,
+    bool *out_unclassified_dropped)
 {
+    if (out_unclassified_dropped != NULL) {
+        *out_unclassified_dropped = false;
+    }
+
     const uint8_t normalized =
         (raw_state == DOOM_BTN_UNCLASSIFIED)
         ? DOOM_BTN_UNCLASSIFIED
@@ -355,11 +479,27 @@ static uint8_t debounce_state(uint8_t raw_state, uint32_t now_ms)
 
     const uint32_t elapsed_ms = (uint32_t)(now_ms - s_cand_since_ms);
 
+    if (s_cand_state == DOOM_BTN_UNCLASSIFIED) {
+        const uint32_t drop_ms =
+            (s_stable_mask != 0U)
+            ? (uint32_t)BOARD_BUTTON_UNCLASSIFIED_HOLD_MS
+            : (uint32_t)BOARD_BUTTON_DEBOUNCE_MS;
+
+        if (s_cand_count >= min_samples && elapsed_ms >= drop_ms) {
+            if (s_stable_mask != 0U) {
+                s_stable_mask = 0U;
+                s_stable_since_ms = s_cand_since_ms;
+                if (out_unclassified_dropped != NULL) {
+                    *out_unclassified_dropped = true;
+                }
+            }
+        }
+        return s_stable_mask;
+    }
+
     if (s_cand_count >= min_samples && elapsed_ms >= BOARD_BUTTON_DEBOUNCE_MS) {
-        const uint8_t next_stable =
-            (s_cand_state == DOOM_BTN_UNCLASSIFIED) ? 0U : s_cand_state;
-        if (next_stable != s_stable_mask) {
-            s_stable_mask = next_stable;
+        if (s_cand_state != s_stable_mask) {
+            s_stable_mask = s_cand_state;
             s_stable_since_ms = s_cand_since_ms;
         }
     }
@@ -531,6 +671,7 @@ void doom_input_reset(void)
     s_prev_menu_mode = false;
     s_prev_title_mode = false;
     clear_single_gesture();
+    clear_menu_chord();
 
     apply_keys(0);
 }
@@ -542,7 +683,8 @@ void doom_input_step(
     bool title_mode,
     bool in_level)
 {
-    const uint8_t stable = debounce_state(raw_mask, now_ms);
+    bool unclassified_dropped = false;
+    const uint8_t stable = debounce_state(raw_mask, now_ms, &unclassified_dropped);
 
     /* Expire active timed pulses. */
     if (s_pulse_keys != 0U &&
@@ -556,6 +698,16 @@ void doom_input_step(
     }
 
     /*
+     * If a prolonged unclassified reading forced a fail-safe drop to NONE,
+     * discard any in-progress gesture without firing short-tap actions.
+     */
+    if (unclassified_dropped) {
+        s_use_chord_active = false;
+        clear_single_gesture();
+        clear_menu_chord();
+    }
+
+    /*
      * When transitioning between title/menu/gameplay while buttons remain held
      * (e.g., confirming "NEW GAME" with Yellow), wait until all buttons are
      * released before interpreting them in the new mode.
@@ -565,6 +717,7 @@ void doom_input_step(
         s_prev_title_mode = title_mode;
         s_use_chord_active = false;
         clear_single_gesture();
+        clear_menu_chord();
         if (stable != 0U) {
             s_wait_all_release = true;
         }
@@ -575,9 +728,9 @@ void doom_input_step(
     if (s_wait_all_release) {
         if (s_use_chord_active) {
             const bool use_still_held =
-                ((stable & (DOOM_BTN_GREEN | DOOM_BTN_RED)) ==
-                 (DOOM_BTN_GREEN | DOOM_BTN_RED)) &&
-                ((stable & DOOM_BTN_YELLOW) == 0U);
+                ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_RED)) ==
+                 (DOOM_BTN_YELLOW | DOOM_BTN_RED)) &&
+                ((stable & DOOM_BTN_GREEN) == 0U);
 
             if (use_still_held && !menu_mode && !title_mode) {
                 held_keys |= KEY_MASK(KEYD_A);
@@ -591,50 +744,59 @@ void doom_input_step(
             s_wait_all_release = false;
             s_use_chord_active = false;
             clear_single_gesture();
+            clear_menu_chord();
         }
     }
     else {
         const unsigned pressed_count = count_bits3(stable);
+        const bool is_green_red_only =
+            (stable == (uint8_t)(DOOM_BTN_GREEN | DOOM_BTN_RED));
 
-        if (pressed_count >= 2U) {
-            clear_single_gesture();
+        /*
+         * If a GREEN+RED chord ended before BOARD_BUTTON_MENU_HOLD_MS:
+         *   - In menu mode (when initiated as a menu chord, not Green repeat
+         *     drift), fire Back (KEYD_B). If one finger lingered, wait for full
+         *     release so the lingering button does not move the menu cursor.
+         *   - On direct release to NONE, clear single-gesture state so an
+         *     aborted GREEN+RED press does not emit a stray turn nudge.
+         */
+        if (s_menu_chord_active && !is_green_red_only) {
+            const bool resolve_menu_back = menu_mode && s_menu_chord_from_menu;
+            clear_menu_chord();
 
-            if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) ==
-                (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) {
-                /* Yellow + Green (or all 3): open/close menu. */
-                s_forward_toggle = false;
+            if (resolve_menu_back && pressed_count < 2U) {
                 trigger_pulse(
-                    KEY_MASK(KEYD_START),
+                    KEY_MASK(KEYD_B),
                     now_ms,
                     BOARD_BUTTON_MENU_PULSE_MS);
-                s_wait_all_release = true;
-            }
-            else if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_RED)) ==
-                     (DOOM_BTN_YELLOW | DOOM_BTN_RED)) {
-                /* Yellow + Red: cycle weapon up (GBADoom uses KEYD_A + KEYD_R). */
-                if (!menu_mode && !title_mode) {
-                    trigger_pulse(
-                        KEY_MASK(KEYD_A) | KEY_MASK(KEYD_R),
-                        now_ms,
-                        BOARD_BUTTON_PULSE_MS);
-                }
-                s_wait_all_release = true;
-            }
-            else if ((stable & (DOOM_BTN_GREEN | DOOM_BTN_RED)) ==
-                     (DOOM_BTN_GREEN | DOOM_BTN_RED)) {
-                /* Green + Red: Use / Open door in gameplay, Back in menu. */
-                if (menu_mode) {
-                    trigger_pulse(
-                        KEY_MASK(KEYD_B),
-                        now_ms,
-                        BOARD_BUTTON_MENU_PULSE_MS);
+                clear_single_gesture();
+                if (stable != 0U) {
                     s_wait_all_release = true;
                 }
-                else if (title_mode) {
+            }
+            else if (stable == 0U) {
+                clear_single_gesture();
+            }
+        }
+
+        if (s_wait_all_release) {
+            /* Short-press menu Back transitioned to wait-for-release above. */
+        }
+        else if (pressed_count >= 2U) {
+            if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_RED)) ==
+                (DOOM_BTN_YELLOW | DOOM_BTN_RED)) {
+                /* Yellow + Red (center + left): Open door / Use in gameplay. */
+                clear_single_gesture();
+                clear_menu_chord();
+
+                if (title_mode) {
                     trigger_pulse(
                         KEY_MASK(KEYD_START),
                         now_ms,
                         BOARD_BUTTON_MENU_PULSE_MS);
+                    s_wait_all_release = true;
+                }
+                else if (menu_mode) {
                     s_wait_all_release = true;
                 }
                 else {
@@ -645,6 +807,67 @@ void doom_input_step(
                         KEY_MASK(KEYD_A),
                         now_ms,
                         BOARD_BUTTON_PULSE_MS);
+                }
+            }
+            else if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) ==
+                     (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) {
+                /* Yellow + Green (center + right): cycle weapon up (KEYD_A + KEYD_R). */
+                clear_single_gesture();
+                clear_menu_chord();
+
+                if (!menu_mode && !title_mode) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_A) | KEY_MASK(KEYD_R),
+                        now_ms,
+                        BOARD_BUTTON_PULSE_MS);
+                }
+                s_wait_all_release = true;
+            }
+            else if (is_green_red_only) {
+                /*
+                 * Green + Red (right + left):
+                 *   - Hold >= BOARD_BUTTON_MENU_HOLD_MS (400ms): toggle menu
+                 *     (KEYD_START).
+                 *   - Short press (< 400ms) in menu: Back (KEYD_B), resolved on
+                 *     release above.
+                 *   - While holding Green (turning in gameplay, or down-repeat
+                 *     in menu), keep Green gesture state alive across brief
+                 *     drift into the adjacent GREEN+RED ADC band.
+                 */
+                const bool green_turn_drift =
+                    (!menu_mode && !title_mode &&
+                     s_single_btn == DOOM_BTN_GREEN);
+                const bool green_menu_repeat_drift =
+                    (menu_mode &&
+                     s_single_btn == DOOM_BTN_GREEN &&
+                     s_menu_repeat_fired);
+
+                if (!green_turn_drift && !green_menu_repeat_drift) {
+                    clear_single_gesture();
+                }
+
+                if (!s_menu_chord_active) {
+                    s_menu_chord_active = true;
+                    s_menu_chord_start_ms = s_stable_since_ms;
+                    s_menu_chord_from_menu =
+                        (menu_mode && !green_menu_repeat_drift);
+                }
+
+                const uint32_t chord_held_ms =
+                    (uint32_t)(now_ms - s_menu_chord_start_ms);
+
+                if (chord_held_ms >= BOARD_BUTTON_MENU_HOLD_MS) {
+                    s_forward_toggle = false;
+                    trigger_pulse(
+                        KEY_MASK(KEYD_START),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                    clear_single_gesture();
+                    clear_menu_chord();
+                    s_wait_all_release = true;
+                }
+                else if (green_turn_drift && s_turn_hold_fired) {
+                    held_keys |= KEY_MASK(KEYD_RIGHT);
                 }
             }
         }
@@ -682,7 +905,7 @@ void doom_input_step(
                     }
                     else {
                         const int nav_key =
-                            (s_single_btn == DOOM_BTN_GREEN)
+                            (s_single_btn == DOOM_BTN_RED)
                             ? KEYD_UP
                             : KEYD_DOWN;
 
@@ -707,13 +930,13 @@ void doom_input_step(
             }
             else {
                 /* Active gameplay (or intermission/finale). */
-                if (s_single_btn == DOOM_BTN_GREEN) {
+                if (s_single_btn == DOOM_BTN_RED) {
                     if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
                         s_turn_hold_fired = true;
                         held_keys |= KEY_MASK(KEYD_LEFT);
                     }
                 }
-                else if (s_single_btn == DOOM_BTN_RED) {
+                else if (s_single_btn == DOOM_BTN_GREEN) {
                     if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
                         s_turn_hold_fired = true;
                         held_keys |= KEY_MASK(KEYD_RIGHT);
@@ -745,7 +968,7 @@ void doom_input_step(
                     }
                     else if (!s_menu_repeat_fired) {
                         const int nav_key =
-                            (s_single_btn == DOOM_BTN_GREEN)
+                            (s_single_btn == DOOM_BTN_RED)
                             ? KEYD_UP
                             : KEYD_DOWN;
                         trigger_pulse(
@@ -766,7 +989,7 @@ void doom_input_step(
                          !s_turn_hold_fired) {
                     /* Quick single-button tap nudges turn left/right cleanly. */
                     const int turn_key =
-                        (s_single_btn == DOOM_BTN_GREEN)
+                        (s_single_btn == DOOM_BTN_RED)
                         ? KEYD_LEFT
                         : KEYD_RIGHT;
                     trigger_pulse(
@@ -805,7 +1028,8 @@ void doom_input_step_adc(
     bool in_level)
 {
     uint8_t classified_mask = 0U;
-    const bool classified = doom_input_classify_adc(adc_raw, &classified_mask);
+    const bool classified =
+        classify_adc_with_hysteresis(adc_raw, s_stable_mask, &classified_mask);
     const uint8_t cand_state =
         classified ? classified_mask : DOOM_BTN_UNCLASSIFIED;
 
