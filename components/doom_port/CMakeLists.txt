@@ -47,13 +47,34 @@ target_compile_options(
         -std=gnu11
 )
 
-# Keep project warnings strict while allowing known pointer-conversion warnings
-# from the upstream sources.
-set_source_files_properties(
-    ${GBADOOM_SOURCES}
-    PROPERTIES
+# Keep project warnings strict (doom_port.c, doom_input.c, etc.) while
+# downgrading known upstream GBADoom warnings to non-fatal warnings.
+# ESP-IDF sets -Werror=all globally; in GCC, bare -Wno-error does not cancel
+# -Werror=all or specific -Werror=<warning> flags, so each warning must be
+# explicitly downgraded with -Wno-error=<warning>.
+# Using SOURCE property COMPILE_OPTIONS ensures these flags are appended after
+# global/target ESP-IDF options and scoped strictly to ${GBADOOM_SOURCES}.
+set_property(
+    SOURCE
+        ${GBADOOM_SOURCES}
+
+    APPEND PROPERTY
         COMPILE_OPTIONS
-            "-Wno-error;-Wno-incompatible-pointer-types"
+            -Wno-error
+            -Wno-incompatible-pointer-types
+            -Wno-error=unused-value
+            -Wno-error=switch
+            -Wno-error=unused-but-set-parameter
+            -Wno-error=comment
+            -Wno-error=misleading-indentation
+            -Wno-error=parentheses
+            -Wno-error=stringop-truncation
+            -Wno-error=format-overflow
+            -Wno-error=implicit-fallthrough
+            -Wno-error=missing-field-initializers
+            -Wno-error=unused-function
+            -Wno-error=unused-variable
+            -Wno-error=unused-but-set-variable
 )
 
 # One upstream renderer source uses clock() on non-GBA targets. Redirect that
