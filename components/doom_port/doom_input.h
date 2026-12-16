@@ -36,7 +36,7 @@ void doom_input_poll(void);
 
 /*
  * Classify an averaged 12-bit ADC raw reading into a button bitmask using the
- * provisional/calibrated threshold windows in board_config.h.
+ * calibrated threshold windows in board_config.h.
  * Returns true if matched (setting *out_mask to 0..7), or false if unclassified.
  */
 bool doom_input_classify_adc(int adc_raw, uint8_t *out_mask);

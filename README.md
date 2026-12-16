@@ -63,16 +63,32 @@ Author : Daniel Fridman (Schermaiolo)
 > - タイトル画面では、いずれかのボタン（または黄+緑）でメインメニューが開きます。
 > - 同時押しは抵抗ラダーのアナログ電圧が単独押しとは別レベルになる前提で判定します。
 
-### ADCしきい値の校正手順（実機未測定・初期値は仮置き）
+### ADCしきい値の校正状況・再校正手順（全7範囲 実測確定済み）
 
-各ボタンおよび同時押しのADC値は実機未測定のため、[`components/board/include/board_config.h`](components/board/include/board_config.h) 内の `BOARD_BUTTON_ADC_*_MIN` / `BOARD_BUTTON_ADC_*_MAX` は**仮置き値**になっています。初回起動時は以下の手順で実測値に合わせて校正してください。
+[`components/board/include/board_config.h`](components/board/include/board_config.h) の `BOARD_BUTTON_ADC_*_MIN` / `BOARD_BUTTON_ADC_*_MAX` は、`GPIO4`（12-bit ADC）の実機測定値をもとに、隣接中点区切りで**未押下・単押し3種・2ボタン同時押し3種の全7範囲を確定済み**です。`2701` 以上（3つ全部同時押し `2700〜2800` を含む）は未分類（`UNCLASSIFIED`）として扱われます。
+
+| 状態 | 実測値（12-bit） | 設定しきい値（`MIN`〜`MAX`） | 状態区分 |
+| :--- | :--- | :--- | :--- |
+| **未押下** (`NONE`) | `0` | `0` 〜 `300` | 実測確定 |
+| **赤** (`RED`) | `600〜700` | `301` 〜 `1075` | 実測確定 |
+| **黄** (`YELLOW`) | `1500` | `1076` 〜 `1675` | 実測確定 |
+| **黄 + 赤** (`YELLOW_RED`) | `1800〜1900` | `1676` 〜 `2075` | 実測確定 |
+| **緑** (`GREEN`) | `2300` | `2076` 〜 `2375` | 実測確定 |
+| **緑 + 赤** (`GREEN_RED`) | `2400〜2500` | `2376` 〜 `2550` | 実測確定 |
+| **黄 + 緑** (`YELLOW_GREEN`) | `2600〜2700` | `2551` 〜 `2700` | 実測確定 |
+| **3つ全部**（および `2701` 以上） | `2700〜2800` | `2701` 以上 | 未分類（対象外） |
+
+> **注意（緑単独と緑+赤の近接について）**:
+> 緑単独（実測 `2300`）と緑+赤の同時押し（実測 `2400〜2500`）は ADC 値が近接しているため、ノイズ・押し方・個体差によっては `GREEN` と `GREEN_RED` の間で誤判定が生じる可能性があります。
+
+別個体・別配線で値がずれて再校正する場合は以下の手順で調整してください。
 
 1. ファームウェアを書き込み、シリアルモニタ（`115200 bps`）を開きます。
 2. 既定で校正ログ（`BOARD_BUTTON_ADC_CAL_LOG_ENABLE = 1`）が有効になっており、平均化後のADC生値が定期的（1秒ごと）および値変化時に即時出力されます。未分類のレベルになった場合は常に警告が出力されます。
-   - 通常ログ例: `ADC cal: raw=4095 classified=NONE stable=NONE`
-   - 未分類ログ例: `ADC unclassified level: raw=1480 (stable=NONE)`
-3. **未押下・緑・黄・赤・緑+赤・黄+緑・黄+赤** それぞれの `raw` 値をメモし、重複しないようにマージン（例: ±100〜150）を持たせて [`components/board/include/board_config.h`](components/board/include/board_config.h) の `BOARD_BUTTON_ADC_*_MIN` / `MAX` を更新して再ビルドします（抵抗ラダーの回路上判別できない同時押しは `MIN/MAX` を `-1` にして無効化可能）。
-4. 校正完了後、シリアルの定期ログを止めたい場合は `BOARD_BUTTON_ADC_CAL_LOG_ENABLE` を `0` にしてください（未分類レベルの警告出力は `0` でも継続します）。
+   - 通常ログ例: `ADC cal: raw=0 classified=NONE stable=NONE`
+   - 未分類ログ例: `ADC unclassified level: raw=2750 (stable=NONE)`
+3. 各ボタン／同時押しの `raw` 値をメモし、重複しないように [`components/board/include/board_config.h`](components/board/include/board_config.h) の `BOARD_BUTTON_ADC_*_MIN` / `MAX` を更新して再ビルドします（不要・判別困難な同時押しは `MIN/MAX` を `-1` にして無効化可能）。
+4. シリアルの定期ログを止めたい場合は `BOARD_BUTTON_ADC_CAL_LOG_ENABLE` を `0` にしてください（未分類レベルの警告出力は `0` でも継続します）。
 
 ---
 

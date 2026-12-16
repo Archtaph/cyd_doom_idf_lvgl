@@ -26,11 +26,14 @@
  *     Green + Red         : Back to parent menu (KEYD_B)
  *
  *   Notes:
- *     - Threshold windows in board_config.h are provisional until measured on
- *       the target board.
- *     - Simultaneous presses produce distinct resistor-ladder analog levels;
- *       any level outside all configured windows is reported over serial as an
- *       unclassified level for calibration.
+ *     - All 7 threshold windows (idle, 3 single-press, 3 two-button chords)
+ *       in board_config.h are calibrated from hardware measurements; values
+ *       >= 2701 (including pressing all 3 buttons) are unclassified.
+ *     - Green alone (~2300) and Green+Red (~2400..2500) are close in voltage,
+ *       so misclassification between GREEN and GREEN_RED may occur depending
+ *       on noise or press stability.
+ *     - Any level outside all configured windows is reported over serial as an
+ *       unclassified level for diagnostics/re-calibration.
  */
 
 /* GBADoom headers must be parsed before ESP-IDF headers. */
@@ -484,7 +487,7 @@ esp_err_t doom_input_init(void)
     ESP_LOGI(
         TAG,
         "OPEN-SMART analog 3-button initialized: SIG=GPIO%d (ADC%d_CH%d), "
-        "samples=%u, debounce=%ums/%u, cal_log=%s (provisional thresholds)",
+        "samples=%u, debounce=%ums/%u, cal_log=%s (calibrated)",
         (int)BOARD_BUTTON_ADC_PIN,
         (int)BOARD_BUTTON_ADC_UNIT + 1,
         (int)BOARD_BUTTON_ADC_CHANNEL,

@@ -119,69 +119,83 @@
 #endif
 
 /*
- * PROVISIONAL (UNMEASURED / 仮置き) 12-bit ADC raw threshold windows (0..4095).
+ * CALIBRATED (実測確定: 未押下 + 単押し3種 + 2ボタン同時押し3種 = 全7範囲)
+ * 12-bit ADC raw threshold windows (0..4095, GPIO4 / ADC2_CH0, 12dB attenuation).
  *
- * IMPORTANT:
- *   Actual resistor-ladder voltages for this OPEN-SMART board have NOT been
- *   measured on hardware yet. The ranges below are provisional placeholders
- *   assuming pull-up idle near 3V3 (~4095) and distinct non-overlapping bands
- *   for each single button and 2-button simultaneous press.
+ * Measured hardware values (pull-down ladder: idle near 0):
+ *   - None         (未押下)  : 0
+ *   - Red          (赤)      : 600..700   (center 650)
+ *   - Yellow       (黄)      : 1500
+ *   - Yellow + Red (黄+赤)   : 1800..1900 (center 1850)
+ *   - Green        (緑)      : 2300
+ *   - Green + Red  (緑+赤)   : 2400..2500 (center 2450)
+ *   - Yellow+Green (黄+緑)   : 2600..2700 (center 2650)
+ *   - All 3 buttons(3つ全部) : 2700..2800 (unclassified / >= 2701)
  *
- * Calibration workflow:
- *   1. Flash and open serial monitor (115200 bps).
- *   2. Observe "ADC cal: raw=..." / "ADC unclassified level: raw=..." logs
- *      for idle, Green, Yellow, Red, and each 2-button simultaneous press.
- *   3. Update the MIN/MAX windows below (or set MIN/MAX to -1 to disable a
- *      combination if the resistor ladder cannot distinguish that chord).
- *      If the board idles near 0 (pull-down), adjust all ranges accordingly.
+ * Notes:
+ *   - All 7 ranges are partitioned at midpoints of adjacent measured values
+ *     with no overlap:
+ *       NONE 0..300, RED 301..1075, YELLOW 1076..1675,
+ *       YELLOW_RED 1676..2075, GREEN 2076..2375, GREEN_RED 2376..2550,
+ *       YELLOW_GREEN 2551..2700.
+ *   - Values >= 2701 (including pressing all 3 buttons at 2700..2800) are
+ *     treated as unclassified.
+ *   - CAUTION: Green alone (~2300) and Green+Red (~2400..2500) are close in
+ *     ADC value, so misclassification between GREEN and GREEN_RED may occur
+ *     depending on noise, press stability, or hardware variance.
+ *   - To re-calibrate on another board/wiring, monitor serial "ADC cal: raw=..."
+ *     / "ADC unclassified level: raw=..." at 115200 bps and adjust MIN/MAX
+ *     below (or set MIN/MAX to -1 to disable a chord).
  */
+
+/* --- Calibrated (実測確定): 7 non-overlapping ranges in ascending ADC order --- */
 #ifndef BOARD_BUTTON_ADC_NONE_MIN
-#define BOARD_BUTTON_ADC_NONE_MIN           3700
+#define BOARD_BUTTON_ADC_NONE_MIN           0      /* 確定: 未押下 (実測: 0) */
 #endif
 #ifndef BOARD_BUTTON_ADC_NONE_MAX
-#define BOARD_BUTTON_ADC_NONE_MAX           4095
-#endif
-
-#ifndef BOARD_BUTTON_ADC_GREEN_MIN
-#define BOARD_BUTTON_ADC_GREEN_MIN          2600
-#endif
-#ifndef BOARD_BUTTON_ADC_GREEN_MAX
-#define BOARD_BUTTON_ADC_GREEN_MAX          3200
-#endif
-
-#ifndef BOARD_BUTTON_ADC_YELLOW_MIN
-#define BOARD_BUTTON_ADC_YELLOW_MIN         1700
-#endif
-#ifndef BOARD_BUTTON_ADC_YELLOW_MAX
-#define BOARD_BUTTON_ADC_YELLOW_MAX         2200
-#endif
-
-#ifndef BOARD_BUTTON_ADC_YELLOW_GREEN_MIN
-#define BOARD_BUTTON_ADC_YELLOW_GREEN_MIN   1350
-#endif
-#ifndef BOARD_BUTTON_ADC_YELLOW_GREEN_MAX
-#define BOARD_BUTTON_ADC_YELLOW_GREEN_MAX   1650
+#define BOARD_BUTTON_ADC_NONE_MAX           300    /* 確定: 0と赤下端600の中点 */
 #endif
 
 #ifndef BOARD_BUTTON_ADC_RED_MIN
-#define BOARD_BUTTON_ADC_RED_MIN            900
+#define BOARD_BUTTON_ADC_RED_MIN            301    /* 確定: 赤 (実測: 600..700, 中心650) */
 #endif
 #ifndef BOARD_BUTTON_ADC_RED_MAX
-#define BOARD_BUTTON_ADC_RED_MAX            1300
+#define BOARD_BUTTON_ADC_RED_MAX            1075   /* 確定: 650と1500の中点 */
 #endif
 
-#ifndef BOARD_BUTTON_ADC_GREEN_RED_MIN
-#define BOARD_BUTTON_ADC_GREEN_RED_MIN      450
+#ifndef BOARD_BUTTON_ADC_YELLOW_MIN
+#define BOARD_BUTTON_ADC_YELLOW_MIN         1076   /* 確定: 黄 (実測: 1500) */
 #endif
-#ifndef BOARD_BUTTON_ADC_GREEN_RED_MAX
-#define BOARD_BUTTON_ADC_GREEN_RED_MAX      800
+#ifndef BOARD_BUTTON_ADC_YELLOW_MAX
+#define BOARD_BUTTON_ADC_YELLOW_MAX         1675   /* 確定: 1500と黄+赤1850の中点 */
 #endif
 
 #ifndef BOARD_BUTTON_ADC_YELLOW_RED_MIN
-#define BOARD_BUTTON_ADC_YELLOW_RED_MIN     0
+#define BOARD_BUTTON_ADC_YELLOW_RED_MIN     1676   /* 確定: 黄+赤 (実測: 1800..1900, 中心1850) */
 #endif
 #ifndef BOARD_BUTTON_ADC_YELLOW_RED_MAX
-#define BOARD_BUTTON_ADC_YELLOW_RED_MAX     350
+#define BOARD_BUTTON_ADC_YELLOW_RED_MAX     2075   /* 確定: 黄+赤1850と緑2300の中点 */
+#endif
+
+#ifndef BOARD_BUTTON_ADC_GREEN_MIN
+#define BOARD_BUTTON_ADC_GREEN_MIN          2076   /* 確定: 緑 (実測: 2300) */
+#endif
+#ifndef BOARD_BUTTON_ADC_GREEN_MAX
+#define BOARD_BUTTON_ADC_GREEN_MAX          2375   /* 確定: 緑2300と緑+赤2450の中点 (近接のため誤判定注意) */
+#endif
+
+#ifndef BOARD_BUTTON_ADC_GREEN_RED_MIN
+#define BOARD_BUTTON_ADC_GREEN_RED_MIN      2376   /* 確定: 緑+赤 (実測: 2400..2500 / 緑単独2300と近接のため誤判定注意) */
+#endif
+#ifndef BOARD_BUTTON_ADC_GREEN_RED_MAX
+#define BOARD_BUTTON_ADC_GREEN_RED_MAX      2550   /* 確定: 緑+赤2450と黄+緑2650の中点 */
+#endif
+
+#ifndef BOARD_BUTTON_ADC_YELLOW_GREEN_MIN
+#define BOARD_BUTTON_ADC_YELLOW_GREEN_MIN   2551   /* 確定: 黄+緑 (実測: 2600..2700, 中心2650) */
+#endif
+#ifndef BOARD_BUTTON_ADC_YELLOW_GREEN_MAX
+#define BOARD_BUTTON_ADC_YELLOW_GREEN_MAX   2700   /* 確定: 2701以上は未分類 (3つ全部 2700..2800 を含む) */
 #endif
 
 /*
