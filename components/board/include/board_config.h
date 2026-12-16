@@ -115,7 +115,7 @@
 
 /* Number of ADC oneshot samples averaged per poll (trimmed mean when >= 4). */
 #ifndef BOARD_BUTTON_ADC_SAMPLES
-#define BOARD_BUTTON_ADC_SAMPLES        8U
+#define BOARD_BUTTON_ADC_SAMPLES        4U
 #endif
 
 /*
@@ -219,7 +219,7 @@
 
 /* Debounce and gesture timing (milliseconds / confirmation polls). */
 #ifndef BOARD_BUTTON_DEBOUNCE_MS
-#define BOARD_BUTTON_DEBOUNCE_MS         25U
+#define BOARD_BUTTON_DEBOUNCE_MS         12U
 #endif
 
 #ifndef BOARD_BUTTON_DEBOUNCE_SAMPLES

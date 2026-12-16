@@ -71,6 +71,7 @@ static uint8_t s_cand_state;
 static uint32_t s_cand_since_ms;
 static uint16_t s_cand_count;
 static uint8_t s_stable_mask;
+static uint32_t s_stable_since_ms;
 
 /* Calibration and unclassified-level serial diagnostic state. */
 static bool s_cal_log_valid;
@@ -98,6 +99,7 @@ static bool s_use_chord_active;
 static uint8_t s_single_btn;
 static uint32_t s_single_start_ms;
 static bool s_yellow_long_fired;
+static bool s_turn_hold_fired;
 static bool s_menu_repeat_fired;
 static uint32_t s_menu_last_repeat_ms;
 
@@ -166,6 +168,7 @@ static void clear_single_gesture(void)
     s_single_btn = 0;
     s_single_start_ms = 0;
     s_yellow_long_fired = false;
+    s_turn_hold_fired = false;
     s_menu_repeat_fired = false;
     s_menu_last_repeat_ms = 0;
 }
@@ -353,11 +356,11 @@ static uint8_t debounce_state(uint8_t raw_state, uint32_t now_ms)
     const uint32_t elapsed_ms = (uint32_t)(now_ms - s_cand_since_ms);
 
     if (s_cand_count >= min_samples && elapsed_ms >= BOARD_BUTTON_DEBOUNCE_MS) {
-        if (s_cand_state == DOOM_BTN_UNCLASSIFIED) {
-            s_stable_mask = 0U;
-        }
-        else {
-            s_stable_mask = s_cand_state;
+        const uint8_t next_stable =
+            (s_cand_state == DOOM_BTN_UNCLASSIFIED) ? 0U : s_cand_state;
+        if (next_stable != s_stable_mask) {
+            s_stable_mask = next_stable;
+            s_stable_since_ms = s_cand_since_ms;
         }
     }
 
@@ -505,6 +508,7 @@ void doom_input_reset(void)
     s_cand_since_ms = 0U;
     s_cand_count = 0U;
     s_stable_mask = 0U;
+    s_stable_since_ms = 0U;
 
     s_cal_log_valid = false;
     s_cal_log_raw = 0;
@@ -647,8 +651,9 @@ void doom_input_step(
         else if (pressed_count == 1U) {
             if (s_single_btn != stable) {
                 s_single_btn = stable;
-                s_single_start_ms = now_ms;
+                s_single_start_ms = s_stable_since_ms;
                 s_yellow_long_fired = false;
+                s_turn_hold_fired = false;
                 s_menu_repeat_fired = false;
                 s_menu_last_repeat_ms = now_ms;
             }
@@ -704,11 +709,13 @@ void doom_input_step(
                 /* Active gameplay (or intermission/finale). */
                 if (s_single_btn == DOOM_BTN_GREEN) {
                     if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                        s_turn_hold_fired = true;
                         held_keys |= KEY_MASK(KEYD_LEFT);
                     }
                 }
                 else if (s_single_btn == DOOM_BTN_RED) {
                     if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                        s_turn_hold_fired = true;
                         held_keys |= KEY_MASK(KEYD_RIGHT);
                     }
                 }
@@ -756,7 +763,7 @@ void doom_input_step(
                 else if (in_level &&
                          (s_single_btn == DOOM_BTN_GREEN ||
                           s_single_btn == DOOM_BTN_RED) &&
-                         (uint32_t)(now_ms - s_single_start_ms) < BOARD_BUTTON_CHORD_WINDOW_MS) {
+                         !s_turn_hold_fired) {
                     /* Quick single-button tap nudges turn left/right cleanly. */
                     const int turn_key =
                         (s_single_btn == DOOM_BTN_GREEN)
