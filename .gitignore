@@ -1,11 +1,14 @@
 # File   : .gitignore
 # Author : Daniel Fridman (Schermaiolo)
 
-# ESP-IDF generated output
+# ESP-IDF / PlatformIO generated output
 build/
+.pio/
 managed_components/
 sdkconfig
 sdkconfig.old
+sdkconfig.*
+!sdkconfig.defaults
 
 # Generated WAD image flashed into the dedicated data partition
 doom1_cyd.wad

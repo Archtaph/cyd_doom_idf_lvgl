@@ -1,14 +1,36 @@
 /*
  * File     : doom_input.c
- * Platform : ESP32-2432S028R CYD / ESP-IDF
- * Author   : Daniel Fridman (Schermaiolo)
+ * Platform : Classic ESP32 / ESP-IDF (OPEN-SMART Analog 3-Button / ADC2_CH0)
+ * Upstream : Daniel Fridman (Schermaiolo) — schermaiolo/cyd_doom_idf_lvgl
  *
- * Merge calibrated touch and Funduino joystick input into GBADoom keys.
+ * 3-button resistor-ladder analog input scheme for GBADoom:
+ *   Hardware (OPEN-SMART Analog Button, right-side header pins only):
+ *     GND -> ESP32 GND
+ *     VCC -> ESP32 3V3
+ *     SIG -> ESP32 GPIO4 (ADC2_CH0; Wi-Fi is unused so ADC2 has no conflict)
  *
- * Input sources own independent key masks and are ORed before transitions are
- * posted.  This matters when, for example, the physical joystick holds FIRE
- * while the touchscreen also touches FIRE: releasing either source alone must
- * not release a key still held by the other source.
+ *   Gameplay controls:
+ *     Green               : Turn left  (KEYD_LEFT)
+ *     Red                 : Turn right (KEYD_RIGHT)
+ *     Yellow (short press): Toggle move forward (KEYD_UP)
+ *     Yellow (long press) : Fire while held     (KEYD_B)
+ *     Green + Red         : Open door / Use     (KEYD_A)
+ *     Yellow + Green      : Menu                (KEYD_START)
+ *     Yellow + Red        : Cycle weapon up     (KEYD_A + KEYD_R)
+ *
+ *   Menu controls (when _g->menuactive || _g->messageToPrint):
+ *     Green               : Cursor up           (KEYD_UP, with auto-repeat)
+ *     Red                 : Cursor down         (KEYD_DOWN, with auto-repeat)
+ *     Yellow              : Confirm / Enter     (KEYD_A)
+ *     Yellow + Green      : Close menu          (KEYD_START)
+ *     Green + Red         : Back to parent menu (KEYD_B)
+ *
+ *   Notes:
+ *     - Threshold windows in board_config.h are provisional until measured on
+ *       the target board.
+ *     - Simultaneous presses produce distinct resistor-ladder analog levels;
+ *       any level outside all configured windows is reported over serial as an
+ *       unclassified level for calibration.
  */
 
 /* GBADoom headers must be parsed before ESP-IDF headers. */
@@ -20,64 +42,136 @@
 
 #include "doom_input.h"
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 #include "board_config.h"
-#include "controller_input.h"
-#include "touch_input.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "esp_timer.h"
 
-/* -------------------------------------------------------------------------- */
-/* Virtual-touch geometry                                                     */
-/* -------------------------------------------------------------------------- */
-
-#define DPAD_RIGHT_EDGE          176
-#define DPAD_LEFT_THRESHOLD      60
-#define DPAD_RIGHT_THRESHOLD     116
-#define DPAD_UP_THRESHOLD        122
-#define DPAD_DOWN_THRESHOLD      178
-
-#define TOP_STRIP_HEIGHT         48
-#define MENU_RIGHT_EDGE          96
-#define MAP_LEFT_EDGE            224
-
-#define ACTION_SPLIT_Y           144
-
-/* -------------------------------------------------------------------------- */
-/* Physical joystick tuning                                                   */
-/* -------------------------------------------------------------------------- */
-
-/*
- * About 12% of a 12-bit ADC range.  The center is measured at startup, so this
- * is only the neutral dead zone around the real potentiometer center.
- */
-#define JOYSTICK_DEADZONE_RAW    500
+#define DOOM_BTN_MASK_VALID \
+    ((uint8_t)(DOOM_BTN_GREEN | DOOM_BTN_YELLOW | DOOM_BTN_RED))
 
 #define KEY_MASK(key) \
     ((uint16_t)(1U << (unsigned)(key)))
 
+static const char *TAG = "doom_input";
 
-static uint16_t s_touch_keys_held;
-static uint16_t s_controller_keys_held;
+static adc_oneshot_unit_handle_t s_adc_handle = NULL;
+static bool s_adc_initialized = false;
+
+/* Whole-state debouncer for single-wire analog resistor-ladder levels. */
+static uint8_t s_cand_state;
+static uint32_t s_cand_since_ms;
+static uint16_t s_cand_count;
+static uint8_t s_stable_mask;
+
+/* Calibration and unclassified-level serial diagnostic state. */
+static bool s_cal_log_valid;
+static int s_cal_log_raw;
+static uint8_t s_cal_log_cand;
+static uint8_t s_cal_log_stable;
+static uint32_t s_cal_log_ms;
+
+static bool s_unclass_log_valid;
+static int s_unclass_log_raw;
+static uint32_t s_unclass_log_ms;
+
+static bool s_read_err_log_valid;
+static uint32_t s_read_err_log_ms;
+
+/* Logical key & gesture state. */
 static uint16_t s_posted_keys_held;
+static uint16_t s_pulse_keys;
+static uint32_t s_pulse_until_ms;
 
-/*
- * The Funduino K switch doubles as MENU ENTER while a Doom menu is open and
- * FIRE during gameplay.  Latch the logical key for the whole physical press
- * so a menu selection that closes the menu cannot turn the same held press
- * into an immediate FIRE event.
- */
-static bool s_controller_k_was_pressed;
-static int s_controller_k_latched_key = KEYD_B;
+static bool s_forward_toggle;
+static bool s_wait_all_release;
+static bool s_use_chord_active;
+
+static uint8_t s_single_btn;
+static uint32_t s_single_start_ms;
+static bool s_yellow_long_fired;
+static bool s_menu_repeat_fired;
+static uint32_t s_menu_last_repeat_ms;
+
+static bool s_prev_menu_mode;
+static bool s_prev_title_mode;
 
 /* -------------------------------------------------------------------------- */
-/* GBADoom event generation                                                   */
+/* Helpers                                                                    */
 /* -------------------------------------------------------------------------- */
 
-/* Post one GBADoom key event only when a logical key changes state. */
-static void post_key(
-    evtype_t type,
-    int key)
+static int iabs_diff(int a, int b)
+{
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+static bool in_adc_window(int raw, int min_v, int max_v)
+{
+    return (min_v >= 0) && (max_v >= min_v) && (raw >= min_v) && (raw <= max_v);
+}
+
+static const char *btn_state_name(uint8_t state)
+{
+    if (state == DOOM_BTN_UNCLASSIFIED) {
+        return "UNCLASSIFIED";
+    }
+
+    switch (state & DOOM_BTN_MASK_VALID) {
+        case 0U:
+            return "NONE";
+        case DOOM_BTN_GREEN:
+            return "GREEN";
+        case DOOM_BTN_YELLOW:
+            return "YELLOW";
+        case DOOM_BTN_RED:
+            return "RED";
+        case (DOOM_BTN_GREEN | DOOM_BTN_RED):
+            return "GREEN+RED";
+        case (DOOM_BTN_YELLOW | DOOM_BTN_GREEN):
+            return "YELLOW+GREEN";
+        case (DOOM_BTN_YELLOW | DOOM_BTN_RED):
+            return "YELLOW+RED";
+        case (DOOM_BTN_GREEN | DOOM_BTN_YELLOW | DOOM_BTN_RED):
+            return "GREEN+YELLOW+RED";
+        default:
+            return "UNKNOWN";
+    }
+}
+
+static unsigned count_bits3(uint8_t mask)
+{
+    unsigned count = 0;
+    if (mask & DOOM_BTN_GREEN) {
+        count++;
+    }
+    if (mask & DOOM_BTN_YELLOW) {
+        count++;
+    }
+    if (mask & DOOM_BTN_RED) {
+        count++;
+    }
+    return count;
+}
+
+static void clear_single_gesture(void)
+{
+    s_single_btn = 0;
+    s_single_start_ms = 0;
+    s_yellow_long_fired = false;
+    s_menu_repeat_fired = false;
+    s_menu_last_repeat_ms = 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* GBADoom event posting                                                      */
+/* -------------------------------------------------------------------------- */
+
+static void post_key(evtype_t type, int key)
 {
     event_t event = {
         .type = type,
@@ -89,8 +183,7 @@ static void post_key(
     D_PostEvent(&event);
 }
 
-/* Merge all enabled physical input sources before updating the engine key state. */
-static void apply_merged_keys(void)
+static void apply_keys(uint16_t new_keys)
 {
     static const int keys[] = {
         KEYD_UP,
@@ -99,219 +192,648 @@ static void apply_merged_keys(void)
         KEYD_RIGHT,
         KEYD_A,
         KEYD_B,
+        KEYD_L,
+        KEYD_R,
         KEYD_START,
         KEYD_SELECT,
     };
 
-    const uint16_t new_keys =
-        s_touch_keys_held |
-        s_controller_keys_held;
-
-    for (unsigned i = 0;
-         i < sizeof(keys) / sizeof(keys[0]);
-         i++) {
-
+    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         const int key = keys[i];
         const uint16_t bit = KEY_MASK(key);
-        const bool was_down =
-            (s_posted_keys_held & bit) != 0;
-        const bool is_down =
-            (new_keys & bit) != 0;
+        const bool was_down = (s_posted_keys_held & bit) != 0U;
+        const bool is_down = (new_keys & bit) != 0U;
 
         if (was_down == is_down) {
             continue;
         }
 
-        post_key(
-            is_down ? ev_keydown : ev_keyup,
-            key);
+        post_key(is_down ? ev_keydown : ev_keyup, key);
     }
 
     s_posted_keys_held = new_keys;
 }
 
-/* -------------------------------------------------------------------------- */
-/* Touch source                                                               */
-/* -------------------------------------------------------------------------- */
-
-/* Translate one calibrated touch point into the virtual Doom control bitmask. */
-static uint16_t touch_zone_to_keys(
-    int x,
-    int y)
+/*
+ * Schedule a timed logical key pulse. If any of those keys are already posted
+ * down (for example rapid menu tapping), release them first so the engine sees
+ * a fresh ev_keydown edge on the same poll.
+ */
+static void trigger_pulse(uint16_t keys, uint32_t now_ms, uint32_t duration_ms)
 {
-    if (y < TOP_STRIP_HEIGHT) {
-        if (x < MENU_RIGHT_EDGE) {
-            return KEY_MASK(KEYD_START);
-        }
-
-        if (x >= MAP_LEFT_EDGE) {
-            return KEY_MASK(KEYD_SELECT);
-        }
-
-        return 0;
+    const uint16_t overlap = s_posted_keys_held & keys;
+    if (overlap != 0U) {
+        apply_keys((uint16_t)(s_posted_keys_held & (uint16_t)(~overlap)));
     }
 
-    if (x < DPAD_RIGHT_EDGE) {
-        uint16_t keys = 0;
-
-        if (x < DPAD_LEFT_THRESHOLD) {
-            keys |= KEY_MASK(KEYD_LEFT);
-        }
-        else if (x > DPAD_RIGHT_THRESHOLD) {
-            keys |= KEY_MASK(KEYD_RIGHT);
-        }
-
-        if (y < DPAD_UP_THRESHOLD) {
-            keys |= KEY_MASK(KEYD_UP);
-        }
-        else if (y > DPAD_DOWN_THRESHOLD) {
-            keys |= KEY_MASK(KEYD_DOWN);
-        }
-
-        return keys;
-    }
-
-    return
-        y < ACTION_SPLIT_Y
-        ? KEY_MASK(KEYD_A)
-        : KEY_MASK(KEYD_B);
-}
-
-/* Poll the optional touch backend and update its contribution to the merged key state. */
-static void poll_touch(void)
-{
-    touch_input_sample_t sample;
-
-    if (touch_input_read(&sample) != ESP_OK) {
-        return;
-    }
-
-    uint16_t keys = 0;
-
-    if (sample.pressed) {
-        keys = touch_zone_to_keys(sample.x, sample.y);
-    }
-
-    if (keys == s_touch_keys_held) {
-        return;
-    }
-
-    s_touch_keys_held = keys;
+    s_pulse_keys |= keys;
+    s_pulse_until_ms = now_ms + duration_ms;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Physical Funduino source                                                   */
+/* ADC sampling, classification, debounce, and calibration logging            */
 /* -------------------------------------------------------------------------- */
 
-/* Translate the Funduino analog axes and pushbutton into Doom movement/action keys. */
-static uint16_t controller_sample_to_keys(
-    const controller_input_sample_t *sample)
+static esp_err_t read_adc_averaged(int *out_raw)
 {
-    uint16_t keys = 0;
-
-    /* Funduino at 3.3 V: left is low X, right is high X. */
-    if (sample->x_raw < sample->x_center - JOYSTICK_DEADZONE_RAW) {
-        keys |= KEY_MASK(KEYD_LEFT);
-    }
-    else if (sample->x_raw > sample->x_center + JOYSTICK_DEADZONE_RAW) {
-        keys |= KEY_MASK(KEYD_RIGHT);
+    if (out_raw == NULL || s_adc_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    /* Funduino at 3.3 V: down is low Y, up is high Y. */
-    if (sample->y_raw < sample->y_center - JOYSTICK_DEADZONE_RAW) {
-        keys |= KEY_MASK(KEYD_DOWN);
-    }
-    else if (sample->y_raw > sample->y_center + JOYSTICK_DEADZONE_RAW) {
-        keys |= KEY_MASK(KEYD_UP);
-    }
+    const unsigned sample_count =
+        (BOARD_BUTTON_ADC_SAMPLES > 0U) ? (unsigned)BOARD_BUTTON_ADC_SAMPLES : 1U;
 
-    /*
-     * GBADoom uses A as menu-enter/use and B as fire/menu-back.  Therefore K
-     * cannot be hard-wired to B: in a menu that would go back instead of
-     * selecting the highlighted entry.  Choose the logical key on the press
-     * edge and keep it latched until release.
-     */
-    if (sample->key_pressed) {
-        if (!s_controller_k_was_pressed) {
-            const bool menu_active =
-                _g != NULL && _g->menuactive;
+    int64_t sum = 0;
+    int min_val = INT_MAX;
+    int max_val = INT_MIN;
 
-            s_controller_k_latched_key =
-                menu_active ? KEYD_A : KEYD_B;
-            s_controller_k_was_pressed = true;
-
+    for (unsigned i = 0; i < sample_count; i++) {
+        int raw = 0;
+        const esp_err_t err =
+            adc_oneshot_read(s_adc_handle, BOARD_BUTTON_ADC_CHANNEL, &raw);
+        if (err != ESP_OK) {
+            return err;
         }
 
-        keys |= KEY_MASK(s_controller_k_latched_key);
+        sum += raw;
+        if (raw < min_val) {
+            min_val = raw;
+        }
+        if (raw > max_val) {
+            max_val = raw;
+        }
+    }
+
+    if (sample_count >= 4U) {
+        const int64_t trimmed_sum = sum - (int64_t)min_val - (int64_t)max_val;
+        const int64_t denom = (int64_t)(sample_count - 2U);
+        *out_raw = (int)((trimmed_sum + (denom / 2)) / denom);
     }
     else {
-        s_controller_k_was_pressed = false;
-        s_controller_k_latched_key = KEYD_B;
+        const int64_t denom = (int64_t)sample_count;
+        *out_raw = (int)((sum + (denom / 2)) / denom);
     }
 
-    return keys;
+    return ESP_OK;
 }
 
-/* Poll the physical joystick backend and update its contribution to the merged key state. */
-static void poll_controller(void)
+bool doom_input_classify_adc(int adc_raw, uint8_t *out_mask)
 {
-    if (!controller_input_is_ready()) {
-        if (s_controller_keys_held != 0) {
-            s_controller_keys_held = 0;
+    uint8_t mask = 0;
+    bool matched = false;
+
+    if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_NONE_MIN, BOARD_BUTTON_ADC_NONE_MAX)) {
+        mask = 0U;
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_GREEN_MIN, BOARD_BUTTON_ADC_GREEN_MAX)) {
+        mask = DOOM_BTN_GREEN;
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_YELLOW_MIN, BOARD_BUTTON_ADC_YELLOW_MAX)) {
+        mask = DOOM_BTN_YELLOW;
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_RED_MIN, BOARD_BUTTON_ADC_RED_MAX)) {
+        mask = DOOM_BTN_RED;
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_GREEN_RED_MIN, BOARD_BUTTON_ADC_GREEN_RED_MAX)) {
+        mask = (uint8_t)(DOOM_BTN_GREEN | DOOM_BTN_RED);
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_YELLOW_GREEN_MIN, BOARD_BUTTON_ADC_YELLOW_GREEN_MAX)) {
+        mask = (uint8_t)(DOOM_BTN_YELLOW | DOOM_BTN_GREEN);
+        matched = true;
+    }
+    else if (in_adc_window(adc_raw, BOARD_BUTTON_ADC_YELLOW_RED_MIN, BOARD_BUTTON_ADC_YELLOW_RED_MAX)) {
+        mask = (uint8_t)(DOOM_BTN_YELLOW | DOOM_BTN_RED);
+        matched = true;
+    }
+
+    if (out_mask != NULL) {
+        *out_mask = matched ? mask : 0U;
+    }
+    return matched;
+}
+
+/*
+ * Whole-state debouncer for resistor-ladder analog levels:
+ *   - Requires the same classified state to persist across both
+ *     BOARD_BUTTON_DEBOUNCE_SAMPLES consecutive polls and
+ *     BOARD_BUTTON_DEBOUNCE_MS elapsed milliseconds before committing.
+ *   - Transient unclassified levels during press/release edges are ignored
+ *     until they persist past debounce, at which point the stable state falls
+ *     back safely to NONE (0) so no button remains stuck held.
+ */
+static uint8_t debounce_state(uint8_t raw_state, uint32_t now_ms)
+{
+    const uint8_t normalized =
+        (raw_state == DOOM_BTN_UNCLASSIFIED)
+        ? DOOM_BTN_UNCLASSIFIED
+        : (uint8_t)(raw_state & DOOM_BTN_MASK_VALID);
+
+    if (s_cand_count == 0U || normalized != s_cand_state) {
+        s_cand_state = normalized;
+        s_cand_since_ms = now_ms;
+        s_cand_count = 1U;
+    }
+    else if (s_cand_count < UINT16_MAX) {
+        s_cand_count++;
+    }
+
+    const uint16_t min_samples =
+        (BOARD_BUTTON_DEBOUNCE_SAMPLES > 0U)
+        ? (uint16_t)BOARD_BUTTON_DEBOUNCE_SAMPLES
+        : 1U;
+
+    const uint32_t elapsed_ms = (uint32_t)(now_ms - s_cand_since_ms);
+
+    if (s_cand_count >= min_samples && elapsed_ms >= BOARD_BUTTON_DEBOUNCE_MS) {
+        if (s_cand_state == DOOM_BTN_UNCLASSIFIED) {
+            s_stable_mask = 0U;
+        }
+        else {
+            s_stable_mask = s_cand_state;
+        }
+    }
+
+    return s_stable_mask;
+}
+
+static void log_adc_diagnostics(
+    int adc_raw,
+    bool classified,
+    uint8_t cand_state,
+    uint8_t stable_mask,
+    uint32_t now_ms)
+{
+    if (!classified) {
+        const bool entered_unclass =
+            (!s_unclass_log_valid) ||
+            (s_cal_log_valid && s_cal_log_cand != DOOM_BTN_UNCLASSIFIED);
+        const bool value_shifted =
+            s_unclass_log_valid &&
+            (iabs_diff(adc_raw, s_unclass_log_raw) >= BOARD_BUTTON_ADC_CAL_LOG_DELTA);
+        const bool periodic_due =
+            s_unclass_log_valid &&
+            ((uint32_t)(now_ms - s_unclass_log_ms) >= BOARD_BUTTON_ADC_CAL_LOG_INTERVAL_MS);
+
+        if (entered_unclass || value_shifted || periodic_due) {
+            ESP_LOGW(
+                TAG,
+                "ADC unclassified level: raw=%d (stable=%s)",
+                adc_raw,
+                btn_state_name(stable_mask));
+
+            s_unclass_log_valid = true;
+            s_unclass_log_raw = adc_raw;
+            s_unclass_log_ms = now_ms;
+
+            s_cal_log_valid = true;
+            s_cal_log_raw = adc_raw;
+            s_cal_log_cand = DOOM_BTN_UNCLASSIFIED;
+            s_cal_log_stable = stable_mask;
+            s_cal_log_ms = now_ms;
         }
         return;
     }
 
-    controller_input_sample_t sample;
-    const esp_err_t err = controller_input_read(&sample);
+#if BOARD_BUTTON_ADC_CAL_LOG_ENABLE
+    const bool first_log = !s_cal_log_valid;
+    const bool value_shifted =
+        s_cal_log_valid &&
+        (iabs_diff(adc_raw, s_cal_log_raw) >= BOARD_BUTTON_ADC_CAL_LOG_DELTA);
+    const bool state_changed =
+        s_cal_log_valid &&
+        (cand_state != s_cal_log_cand || stable_mask != s_cal_log_stable);
+    const bool periodic_due =
+        s_cal_log_valid &&
+        ((uint32_t)(now_ms - s_cal_log_ms) >= BOARD_BUTTON_ADC_CAL_LOG_INTERVAL_MS);
 
-    if (err != ESP_OK) {
-        if (s_controller_keys_held != 0) {
-            s_controller_keys_held = 0;
-        }
-        return;
+    if (first_log || value_shifted || state_changed || periodic_due) {
+        ESP_LOGI(
+            TAG,
+            "ADC cal: raw=%d classified=%s stable=%s",
+            adc_raw,
+            btn_state_name(cand_state),
+            btn_state_name(stable_mask));
+
+        s_cal_log_valid = true;
+        s_cal_log_raw = adc_raw;
+        s_cal_log_cand = cand_state;
+        s_cal_log_stable = stable_mask;
+        s_cal_log_ms = now_ms;
     }
-
-    const uint16_t keys =
-        controller_sample_to_keys(&sample);
-
-    if (keys == s_controller_keys_held) {
-        return;
-    }
-
-    s_controller_keys_held = keys;
+#else
+    (void)adc_raw;
+    (void)cand_state;
+    (void)stable_mask;
+    (void)now_ms;
+#endif
 }
 
 /* -------------------------------------------------------------------------- */
 /* Public API                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/* Release all logical keys before entering a new gameplay session. */
-void doom_input_reset(void)
+esp_err_t doom_input_init(void)
 {
-    s_touch_keys_held = 0;
-    s_controller_keys_held = 0;
-    s_controller_k_was_pressed = false;
-    s_controller_k_latched_key = KEYD_B;
-    apply_merged_keys();
+    if (s_adc_initialized) {
+        return ESP_OK;
+    }
+
+    const adc_oneshot_unit_init_cfg_t unit_cfg = {
+        .unit_id = BOARD_BUTTON_ADC_UNIT,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
+    };
+
+    esp_err_t err = adc_oneshot_new_unit(&unit_cfg, &s_adc_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(
+            TAG,
+            "ADC oneshot unit init failed (unit=%d): %s",
+            (int)BOARD_BUTTON_ADC_UNIT,
+            esp_err_to_name(err));
+        return err;
+    }
+
+    const adc_oneshot_chan_cfg_t chan_cfg = {
+        .atten = BOARD_BUTTON_ADC_ATTEN,
+        .bitwidth = BOARD_BUTTON_ADC_BITWIDTH,
+    };
+
+    err = adc_oneshot_config_channel(
+        s_adc_handle,
+        BOARD_BUTTON_ADC_CHANNEL,
+        &chan_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(
+            TAG,
+            "ADC channel config failed (GPIO%d, ch=%d): %s",
+            (int)BOARD_BUTTON_ADC_PIN,
+            (int)BOARD_BUTTON_ADC_CHANNEL,
+            esp_err_to_name(err));
+        (void)adc_oneshot_del_unit(s_adc_handle);
+        s_adc_handle = NULL;
+        return err;
+    }
+
+    s_adc_initialized = true;
+
+    ESP_LOGI(
+        TAG,
+        "OPEN-SMART analog 3-button initialized: SIG=GPIO%d (ADC%d_CH%d), "
+        "samples=%u, debounce=%ums/%u, cal_log=%s (provisional thresholds)",
+        (int)BOARD_BUTTON_ADC_PIN,
+        (int)BOARD_BUTTON_ADC_UNIT + 1,
+        (int)BOARD_BUTTON_ADC_CHANNEL,
+        (unsigned)BOARD_BUTTON_ADC_SAMPLES,
+        (unsigned)BOARD_BUTTON_DEBOUNCE_MS,
+        (unsigned)BOARD_BUTTON_DEBOUNCE_SAMPLES,
+        BOARD_BUTTON_ADC_CAL_LOG_ENABLE ? "ON" : "OFF");
+
+    return ESP_OK;
 }
 
-/* Poll every enabled input source once for the current Doom frame. */
+void doom_input_reset(void)
+{
+    s_cand_state = 0U;
+    s_cand_since_ms = 0U;
+    s_cand_count = 0U;
+    s_stable_mask = 0U;
+
+    s_cal_log_valid = false;
+    s_cal_log_raw = 0;
+    s_cal_log_cand = 0U;
+    s_cal_log_stable = 0U;
+    s_cal_log_ms = 0U;
+
+    s_unclass_log_valid = false;
+    s_unclass_log_raw = 0;
+    s_unclass_log_ms = 0U;
+
+    s_read_err_log_valid = false;
+    s_read_err_log_ms = 0U;
+
+    s_pulse_keys = 0;
+    s_pulse_until_ms = 0;
+    s_forward_toggle = false;
+    s_wait_all_release = false;
+    s_use_chord_active = false;
+    s_prev_menu_mode = false;
+    s_prev_title_mode = false;
+    clear_single_gesture();
+
+    apply_keys(0);
+}
+
+void doom_input_step(
+    uint8_t raw_mask,
+    uint32_t now_ms,
+    bool menu_mode,
+    bool title_mode,
+    bool in_level)
+{
+    const uint8_t stable = debounce_state(raw_mask, now_ms);
+
+    /* Expire active timed pulses. */
+    if (s_pulse_keys != 0U &&
+        (int32_t)(now_ms - s_pulse_until_ms) >= 0) {
+        s_pulse_keys = 0;
+    }
+
+    /* Reset forward toggle whenever leaving active level gameplay. */
+    if (!in_level || menu_mode || title_mode) {
+        s_forward_toggle = false;
+    }
+
+    /*
+     * When transitioning between title/menu/gameplay while buttons remain held
+     * (e.g., confirming "NEW GAME" with Yellow), wait until all buttons are
+     * released before interpreting them in the new mode.
+     */
+    if (menu_mode != s_prev_menu_mode || title_mode != s_prev_title_mode) {
+        s_prev_menu_mode = menu_mode;
+        s_prev_title_mode = title_mode;
+        s_use_chord_active = false;
+        clear_single_gesture();
+        if (stable != 0U) {
+            s_wait_all_release = true;
+        }
+    }
+
+    uint16_t held_keys = 0;
+
+    if (s_wait_all_release) {
+        if (s_use_chord_active) {
+            const bool use_still_held =
+                ((stable & (DOOM_BTN_GREEN | DOOM_BTN_RED)) ==
+                 (DOOM_BTN_GREEN | DOOM_BTN_RED)) &&
+                ((stable & DOOM_BTN_YELLOW) == 0U);
+
+            if (use_still_held && !menu_mode && !title_mode) {
+                held_keys |= KEY_MASK(KEYD_A);
+            }
+            else {
+                s_use_chord_active = false;
+            }
+        }
+
+        if (stable == 0U) {
+            s_wait_all_release = false;
+            s_use_chord_active = false;
+            clear_single_gesture();
+        }
+    }
+    else {
+        const unsigned pressed_count = count_bits3(stable);
+
+        if (pressed_count >= 2U) {
+            clear_single_gesture();
+
+            if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) ==
+                (DOOM_BTN_YELLOW | DOOM_BTN_GREEN)) {
+                /* Yellow + Green (or all 3): open/close menu. */
+                s_forward_toggle = false;
+                trigger_pulse(
+                    KEY_MASK(KEYD_START),
+                    now_ms,
+                    BOARD_BUTTON_MENU_PULSE_MS);
+                s_wait_all_release = true;
+            }
+            else if ((stable & (DOOM_BTN_YELLOW | DOOM_BTN_RED)) ==
+                     (DOOM_BTN_YELLOW | DOOM_BTN_RED)) {
+                /* Yellow + Red: cycle weapon up (GBADoom uses KEYD_A + KEYD_R). */
+                if (!menu_mode && !title_mode) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_A) | KEY_MASK(KEYD_R),
+                        now_ms,
+                        BOARD_BUTTON_PULSE_MS);
+                }
+                s_wait_all_release = true;
+            }
+            else if ((stable & (DOOM_BTN_GREEN | DOOM_BTN_RED)) ==
+                     (DOOM_BTN_GREEN | DOOM_BTN_RED)) {
+                /* Green + Red: Use / Open door in gameplay, Back in menu. */
+                if (menu_mode) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_B),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                    s_wait_all_release = true;
+                }
+                else if (title_mode) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_START),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                    s_wait_all_release = true;
+                }
+                else {
+                    s_use_chord_active = true;
+                    s_wait_all_release = true;
+                    held_keys |= KEY_MASK(KEYD_A);
+                    trigger_pulse(
+                        KEY_MASK(KEYD_A),
+                        now_ms,
+                        BOARD_BUTTON_PULSE_MS);
+                }
+            }
+        }
+        else if (pressed_count == 1U) {
+            if (s_single_btn != stable) {
+                s_single_btn = stable;
+                s_single_start_ms = now_ms;
+                s_yellow_long_fired = false;
+                s_menu_repeat_fired = false;
+                s_menu_last_repeat_ms = now_ms;
+            }
+
+            const uint32_t held_ms = now_ms - s_single_start_ms;
+
+            if (title_mode) {
+                if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_START),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                    clear_single_gesture();
+                    s_wait_all_release = true;
+                }
+            }
+            else if (menu_mode) {
+                if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                    if (s_single_btn == DOOM_BTN_YELLOW) {
+                        trigger_pulse(
+                            KEY_MASK(KEYD_A),
+                            now_ms,
+                            BOARD_BUTTON_MENU_PULSE_MS);
+                        clear_single_gesture();
+                        s_wait_all_release = true;
+                    }
+                    else {
+                        const int nav_key =
+                            (s_single_btn == DOOM_BTN_GREEN)
+                            ? KEYD_UP
+                            : KEYD_DOWN;
+
+                        if (!s_menu_repeat_fired) {
+                            trigger_pulse(
+                                KEY_MASK(nav_key),
+                                now_ms,
+                                BOARD_BUTTON_MENU_PULSE_MS);
+                            s_menu_repeat_fired = true;
+                            s_menu_last_repeat_ms = now_ms;
+                        }
+                        else if (held_ms >= BOARD_BUTTON_MENU_REPEAT_DELAY_MS &&
+                                 (uint32_t)(now_ms - s_menu_last_repeat_ms) >= BOARD_BUTTON_MENU_REPEAT_MS) {
+                            trigger_pulse(
+                                KEY_MASK(nav_key),
+                                now_ms,
+                                BOARD_BUTTON_MENU_PULSE_MS);
+                            s_menu_last_repeat_ms = now_ms;
+                        }
+                    }
+                }
+            }
+            else {
+                /* Active gameplay (or intermission/finale). */
+                if (s_single_btn == DOOM_BTN_GREEN) {
+                    if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                        held_keys |= KEY_MASK(KEYD_LEFT);
+                    }
+                }
+                else if (s_single_btn == DOOM_BTN_RED) {
+                    if (held_ms >= BOARD_BUTTON_CHORD_WINDOW_MS) {
+                        held_keys |= KEY_MASK(KEYD_RIGHT);
+                    }
+                }
+                else if (s_single_btn == DOOM_BTN_YELLOW) {
+                    if (held_ms >= BOARD_BUTTON_LONG_PRESS_MS) {
+                        s_yellow_long_fired = true;
+                        held_keys |= KEY_MASK(KEYD_B);
+                    }
+                }
+            }
+        }
+        else {
+            /* All buttons released: resolve any pending short tap. */
+            if (s_single_btn != 0U) {
+                if (title_mode) {
+                    trigger_pulse(
+                        KEY_MASK(KEYD_START),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                }
+                else if (menu_mode) {
+                    if (s_single_btn == DOOM_BTN_YELLOW) {
+                        trigger_pulse(
+                            KEY_MASK(KEYD_A),
+                            now_ms,
+                            BOARD_BUTTON_MENU_PULSE_MS);
+                    }
+                    else if (!s_menu_repeat_fired) {
+                        const int nav_key =
+                            (s_single_btn == DOOM_BTN_GREEN)
+                            ? KEYD_UP
+                            : KEYD_DOWN;
+                        trigger_pulse(
+                            KEY_MASK(nav_key),
+                            now_ms,
+                            BOARD_BUTTON_MENU_PULSE_MS);
+                    }
+                }
+                else if (in_level &&
+                         s_single_btn == DOOM_BTN_YELLOW &&
+                         !s_yellow_long_fired) {
+                    /* Short press of Yellow toggles continuous forward movement. */
+                    s_forward_toggle = !s_forward_toggle;
+                }
+                else if (in_level &&
+                         (s_single_btn == DOOM_BTN_GREEN ||
+                          s_single_btn == DOOM_BTN_RED) &&
+                         (uint32_t)(now_ms - s_single_start_ms) < BOARD_BUTTON_CHORD_WINDOW_MS) {
+                    /* Quick single-button tap nudges turn left/right cleanly. */
+                    const int turn_key =
+                        (s_single_btn == DOOM_BTN_GREEN)
+                        ? KEYD_LEFT
+                        : KEYD_RIGHT;
+                    trigger_pulse(
+                        KEY_MASK(turn_key),
+                        now_ms,
+                        BOARD_BUTTON_MENU_PULSE_MS);
+                }
+                else if (!in_level &&
+                         s_single_btn == DOOM_BTN_YELLOW &&
+                         !s_yellow_long_fired) {
+                    /* On intermission/finale screens, tapping Yellow advances. */
+                    trigger_pulse(
+                        KEY_MASK(KEYD_A),
+                        now_ms,
+                        BOARD_BUTTON_PULSE_MS);
+                }
+
+                clear_single_gesture();
+            }
+        }
+    }
+
+    uint16_t new_keys = (uint16_t)(s_pulse_keys | held_keys);
+    if (in_level && !menu_mode && !title_mode && s_forward_toggle) {
+        new_keys |= KEY_MASK(KEYD_UP);
+    }
+
+    apply_keys(new_keys);
+}
+
+void doom_input_step_adc(
+    int adc_raw,
+    uint32_t now_ms,
+    bool menu_mode,
+    bool title_mode,
+    bool in_level)
+{
+    uint8_t classified_mask = 0U;
+    const bool classified = doom_input_classify_adc(adc_raw, &classified_mask);
+    const uint8_t cand_state =
+        classified ? classified_mask : DOOM_BTN_UNCLASSIFIED;
+
+    doom_input_step(cand_state, now_ms, menu_mode, title_mode, in_level);
+    log_adc_diagnostics(adc_raw, classified, cand_state, s_stable_mask, now_ms);
+}
+
 void doom_input_poll(void)
 {
-    if (BOARD_INPUT_ENABLE_TOUCH) {
-        poll_touch();
-    }
-    else {
-        s_touch_keys_held = 0;
+    if (!s_adc_initialized) {
+        return;
     }
 
-    if (BOARD_INPUT_ENABLE_CONTROLLER) {
-        poll_controller();
-    }
-    else {
-        s_controller_keys_held = 0;
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    int adc_raw = 0;
+    const esp_err_t err = read_adc_averaged(&adc_raw);
+    if (err != ESP_OK) {
+        if (!s_read_err_log_valid ||
+            (uint32_t)(now_ms - s_read_err_log_ms) >= BOARD_BUTTON_ADC_CAL_LOG_INTERVAL_MS) {
+            ESP_LOGW(
+                TAG,
+                "ADC read failed on GPIO%d (ADC%d_CH%d): %s",
+                (int)BOARD_BUTTON_ADC_PIN,
+                (int)BOARD_BUTTON_ADC_UNIT + 1,
+                (int)BOARD_BUTTON_ADC_CHANNEL,
+                esp_err_to_name(err));
+            s_read_err_log_valid = true;
+            s_read_err_log_ms = now_ms;
+        }
+        return;
     }
 
-    apply_merged_keys();
+    const bool menu_mode =
+        (_g != NULL) && (_g->menuactive || _g->messageToPrint);
+    const bool title_mode =
+        (_g != NULL) && (_g->gamestate == GS_DEMOSCREEN) && !menu_mode;
+    const bool in_level =
+        (_g != NULL) && (_g->gamestate == GS_LEVEL);
+
+    doom_input_step_adc(adc_raw, now_ms, menu_mode, title_mode, in_level);
 }

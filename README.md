@@ -3,6 +3,162 @@ File   : README.md
 Author : Daniel Fridman (Schermaiolo)
 -->
 
+# ESP32 DOOM (240x240 IPS LCD + OPEN-SMART アナログ3ボタン構成 Fork)
+
+本リポジトリは [`schermaiolo/cyd_doom_idf_lvgl`](https://github.com/schermaiolo/cyd_doom_idf_lvgl)（GBADoomベース）をフォークし、**初代ESP32（ESP-WROOM-32・PSRAMなし・Flash 4MB・右側ピンのみ使用）＋ 240x240 ST7789液晶（GMT130-V1.0・CSピンなし）＋ OPEN-SMART Analog Button（3ピン抵抗ラダー3ボタン基板）**向けに移植した版です。
+
+- **直接起動**: SDカード・タッチパネル・ジョイスティック・LVGLランチャーへの依存を外し、電源投入で直接DOOMが起動します（WAD未書き込み時はシリアルと液晶の両方にエラーと対処手順を表示して停止します）。
+- **240x240表示**: GBADoomの240x160フレームを240x240全面拡大表示（既定）または240x160レターボックス表示に切替可能。SPIクロックは40MHz既定、80MHz切替対応（VSPI IOMUXピン使用）。
+- **アナログ3ボタン操作**: OPEN-SMART Analog Button（抵抗ラダー1本入力）を ESP-IDF `esp_adc` oneshot（`GPIO4 / ADC2_CH0`）でサンプル平均＋状態確定デバウンスして読み取り、短押し/長押し・同時押し（コード）・メニュー操作に対応します。実機校正用のADC生値／未分類レベルシリアル出力を備えます。
+- **右側ピン完結**: ブレッドボードの制約に合わせ、液晶・ボタンともにESP32の**右側ヘッダピンのみ**で完結しています（左側ピンは不使用）。
+- **ビルド環境**: Windows（VS Code + PlatformIO / `espidf` フレームワーク、`espressif32 @ 6.12.0` / ESP-IDF 5.5 固定）およびネイティブ `idf.py` の両対応。
+- **ライセンス・上流帰属**: 上流（`schermaiolo/cyd_doom_idf_lvgl` および `doomhack/GBADoom`）の帰属と **GPL-2.0-or-later** ライセンスをそのまま維持しています（`third_party/gbadoom` サブモジュール本体は未変更）。
+
+---
+
+## 配線表（初代ESP32 右側ピンのみで完結・左側ピン不使用）
+
+### 1. 液晶: GMT130-V1.0（1.3インチ IPS 240x240 / ST7789系 / CSピンなし）
+
+| 液晶ピン | ESP32ピン（右側） | 備考 |
+| :--- | :--- | :--- |
+| `VCC` | `3V3` | 3.3V電源 |
+| `GND` | `GND` | グランド |
+| `SCK` (`SCL`) | `GPIO18` | VSPI (`SPI3_HOST`) ネイティブSCLK（80MHz対応） |
+| `MOSI` (`SDA`) | `GPIO23` | VSPI (`SPI3_HOST`) ネイティブMOSI（80MHz対応） |
+| `DC` | `GPIO21` | Data/Command |
+| `RES` (`RST`) | `GPIO2` | ハードウェアリセット（CSなしモジュールのため必須・下記ストラッピング注記参照） |
+| `BLK` | `3V3` | 3.3V直結（常時点灯） |
+| `CS` | *(なし)* | GMT130-V1.0にはCSピン無し（ソフト設定 `GPIO_NUM_NC` / SPI Mode 3） |
+
+> **GPIO2（液晶 `RES`）に関する注意**:
+> `GPIO2` はESP32の起動時ストラッピングピン（シリアル書き込み／ダウンロードモード突入時にLOWが必要）ですが、液晶側の `RES` 入力は高インピーダンスであり、リセット・書き込み時の状態に干渉せず、**コード起動後にESP32側から出力駆動してハードウェアリセットを行う前提**です。
+> 万一お使いの液晶モジュール個体で `RES` ラインに強めのプルアップ抵抗が入っており書き込みモードに入れない場合のみ、書き込み中だけ `GPIO2` の配線を外してください。
+
+### 2. ボタン基板: OPEN-SMART Analog Button（3ピン `GND`/`VCC`/`SIG` 抵抗ラダー方式）
+
+| ボタン基板ピン | ESP32ピン（右側） | 備考 |
+| :--- | :--- | :--- |
+| `GND` | `GND` | グランド |
+| `VCC` | `3V3` | 3.3V電源（5Vには接続しないこと） |
+| `SIG` | `GPIO4` (`ADC2_CH0`) | 抵抗ラダーのアナログ出力（12-bit ADC / 12dB減衰） |
+
+> **ADC2（`GPIO4 / ADC2_CH0`）に関する注意**:
+> ESP32 の `ADC2` は Wi-Fi 使用時に競合する制約がありますが、**本ファームウェアでは Wi-Fi を一切使用しないため `ADC2_CH0`（`GPIO4`）で問題なく読み取れます**。
+
+---
+
+## 3ボタン操作一覧（OPEN-SMART アナログ抵抗ラダー入力）
+
+| 操作 | ゲーム中 | メニュー内 |
+| :--- | :--- | :--- |
+| **緑** | 左旋回 | 上移動（長押しでリピート） |
+| **赤** | 右旋回 | 下移動（長押しでリピート） |
+| **黄（短押し）** | 前進トグル（ON/OFF） | 決定（Enter） |
+| **黄（長押し）** | 射撃（押している間連射） | 決定（Enter） |
+| **緑 + 赤（同時押し）** | ドア開け / スイッチ（Use） | 1つ前のメニューへ戻る |
+| **黄 + 緑（同時押し）** | メニューを開く | メニューを閉じる |
+| **黄 + 赤（同時押し）** | 武器切替（次武器へサイクル） | — |
+
+> - タイトル画面では、いずれかのボタン（または黄+緑）でメインメニューが開きます。
+> - 同時押しは抵抗ラダーのアナログ電圧が単独押しとは別レベルになる前提で判定します。
+
+### ADCしきい値の校正手順（実機未測定・初期値は仮置き）
+
+各ボタンおよび同時押しのADC値は実機未測定のため、[`components/board/include/board_config.h`](components/board/include/board_config.h) 内の `BOARD_BUTTON_ADC_*_MIN` / `BOARD_BUTTON_ADC_*_MAX` は**仮置き値**になっています。初回起動時は以下の手順で実測値に合わせて校正してください。
+
+1. ファームウェアを書き込み、シリアルモニタ（`115200 bps`）を開きます。
+2. 既定で校正ログ（`BOARD_BUTTON_ADC_CAL_LOG_ENABLE = 1`）が有効になっており、平均化後のADC生値が定期的（1秒ごと）および値変化時に即時出力されます。未分類のレベルになった場合は常に警告が出力されます。
+   - 通常ログ例: `ADC cal: raw=4095 classified=NONE stable=NONE`
+   - 未分類ログ例: `ADC unclassified level: raw=1480 (stable=NONE)`
+3. **未押下・緑・黄・赤・緑+赤・黄+緑・黄+赤** それぞれの `raw` 値をメモし、重複しないようにマージン（例: ±100〜150）を持たせて [`components/board/include/board_config.h`](components/board/include/board_config.h) の `BOARD_BUTTON_ADC_*_MIN` / `MAX` を更新して再ビルドします（抵抗ラダーの回路上判別できない同時押しは `MIN/MAX` を `-1` にして無効化可能）。
+4. 校正完了後、シリアルの定期ログを止めたい場合は `BOARD_BUTTON_ADC_CAL_LOG_ENABLE` を `0` にしてください（未分類レベルの警告出力は `0` でも継続します）。
+
+---
+
+## 表示モード・SPIクロックの切替Define
+
+[`components/board/include/board_config.h`](components/board/include/board_config.h) のマクロ、または [`platformio.ini`](platformio.ini) の `build_flags` で切り替えられます。
+
+| Define | 既定値 | 説明 |
+| :--- | :--- | :--- |
+| `BOARD_LCD_LETTERBOX` | `0` | `0`: 240x240全面拡大表示（既定） / `1`: 240x160レターボックス表示（上下黒帯40px） |
+| `BOARD_LCD_SPI_80MHZ` | `0` | `0`: 40MHz（既定） / `1`: 80MHz（VSPI IOMUXピン18/23使用、実機動作確認済み） |
+| `BOARD_LCD_SPI_MODE` | `3` | CSなしST7789向けSPI Mode 3（表示されない場合のみ確認） |
+| `BOARD_LCD_INVERT_COLORS` | `1` | IPS向け色反転 (`INVON 0x21`)。色が反転している場合は `0` |
+| `BOARD_LCD_MADCTL` / `BOARD_LCD_Y_OFFSET` | `0x00` / `0` | 180度回転したい場合は `MADCTL=0xC0`, `Y_OFFSET=80` |
+
+---
+
+## ビルド・書き込み手順（Windows PowerShell / VS Code + PlatformIO）
+
+### 1. サブモジュール初期化
+
+```powershell
+git submodule update --init --recursive
+```
+
+### 2. ファームウェアのビルドと書き込み（PlatformIO / COM6）
+
+1. VS Code で本フォルダを開きます（PlatformIO拡張が `platformio.ini` を自動認識します）。
+2. シリアルポートが `COM6` 以外の場合は [`platformio.ini`](platformio.ini) の `upload_port` / `monitor_port` を変更してください。
+3. PlatformIO の **Build** → **Upload**（または PowerShell で以下を実行）:
+
+```powershell
+pio run -t upload
+pio device monitor
+```
+
+> **ネイティブ ESP-IDF (`idf.py`) でビルドする場合**:
+> ```powershell
+> idf.py reconfigure
+> idf.py build
+> idf.py -p COM6 flash monitor
+> ```
+
+### 3. 体験版WADの生成とFlash書き込み（Windows PowerShell）
+
+WADは既存の専用Flashパーティション（[`partitions.csv`](partitions.csv) の `wad`、オフセット **`0x118000`**、サイズ `0x2e8000`）に書き込む方式を維持しています。WADファイル自体はリポジトリに含めません（`.gitignore` 対象）。
+
+#### (a) 体験版WAD (`doom1_cyd.wad`) の生成
+
+`third_party/gbadoom` 内のシェアウェアIWADからESP32用の縮小版WADを生成します（E1M1〜E1M5プレイ可能）。
+
+```powershell
+python tools/build_flash_wad.py
+```
+
+成功するとリポジトリ直下に `doom1_cyd.wad` が生成されます。
+
+#### (b) `esptool` で `0x118000` に書き込み
+
+> **書き込み時の注意（BOOTボタン手動操作・GPIO2）**:
+> - ESP32開発ボードによっては自動リセットが効かず `Connecting........_____.....` のまま進まないことがあります。その場合は、**コマンド実行後に基板上の `BOOT` ボタンを押したまま**にし、`Writing at 0x00118000...` が始まったら離してください（うまくいかない場合は `BOOT` を押したまま `EN/RST` を1回押してから `BOOT` を離します）。
+> - `GPIO2`（液晶 `RES`）は起動時ストラッピングピンですが、通常は高インピーダンス入力のため接続したままで書き込み可能です。万一書き込みに入れない場合のみ、一時的に `GPIO2` の配線を外してください。
+> - シリアルモニタが開いていると `COM6` が占有されるため、書き込み前に必ず閉じてください。
+
+Python環境に `esptool` が入っている場合:
+
+```powershell
+python -m esptool --chip esp32 --port COM6 --baud 460800 write_flash 0x118000 doom1_cyd.wad
+```
+
+PlatformIO同梱の `esptool.py` を使う場合（別途 `pip install esptool` 不要）:
+
+```powershell
+& "$env:USERPROFILE\.platformio\penv\Scripts\python.exe" `
+  "$env:USERPROFILE\.platformio\packages\tool-esptoolpy\esptool.py" `
+  --chip esp32 --port COM6 --baud 460800 write_flash 0x118000 doom1_cyd.wad
+```
+
+書き込み後、ESP32をリセット（`EN`ボタン）するとDOOMが直接起動します。
+
+---
+
+## Upstream README（元の CYD プロジェクト説明）
+
+以下はフォーク元 [`schermaiolo/cyd_doom_idf_lvgl`](https://github.com/schermaiolo/cyd_doom_idf_lvgl) のオリジナルREADMEです。
+
 # CYD Doom — ESP-IDF + LVGL
 
 ![ESP32](https://img.shields.io/badge/ESP32-CYD-red)

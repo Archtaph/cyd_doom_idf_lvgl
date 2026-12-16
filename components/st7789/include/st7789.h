@@ -1,12 +1,14 @@
 /*
  * File     : st7789.h
- * Platform : ESP32-2432S028R CYD / ESP-IDF
- * Author   : Daniel Fridman (Schermaiolo)
+ * Platform : Classic ESP32 / ESP-IDF (GMT130-V1.0 240x240 ST7789 IPS)
+ * Upstream : Daniel Fridman (Schermaiolo) — schermaiolo/cyd_doom_idf_lvgl
  *
- * ST7789 LCD interface used by the CYD Doom port.
+ * ST7789 LCD interface used by the direct-boot ESP32 Doom port.
  *
- * The implementation owns the LCD SPI device and its DMA buffers. Higher-level
- * code supplies RGB565 colors or indexed pixels plus a preconverted palette.
+ * The implementation owns the LCD SPI device and two ping-pong DMA buffers.
+ * Higher-level code supplies indexed Doom frames (plus a preconverted wire
+ * palette), raw RGB565 wire blocks, or solid-rect/text primitives for startup
+ * error reporting without LVGL.
  */
 
 #pragma once
@@ -20,12 +22,10 @@
 /* Initialize the ST7789 panel, SPI device and DMA buffers. */
 esp_err_t st7789_init(void);
 
-/*
- * Release the ST7789 SPI device, bus and DMA storage.
- *
- * Used by Doom to recreate the panel transport after launcher/SD-card
- * teardown, while the LVGL display object itself remains alive.
- */
+/* Return true if the ST7789 driver has been initialized. */
+bool st7789_is_initialized(void);
+
+/* Release the ST7789 SPI device, bus and DMA storage. */
 esp_err_t st7789_deinit(void);
 
 /*
@@ -48,9 +48,6 @@ esp_err_t st7789_blit_indexed8_scaled(
 
 /*
  * Present an RGB565 buffer whose bytes are already ordered for the LCD wire.
- *
- * This path is used by LVGL with LV_COLOR_FORMAT_RGB565_SWAPPED, so the
- * rendered buffer can be transmitted without a per-pixel conversion pass.
  */
 esp_err_t st7789_blit_rgb565_wire(
     int x,
@@ -59,3 +56,25 @@ esp_err_t st7789_blit_rgb565_wire(
     int height,
     const void *pixels,
     size_t bytes);
+
+/*
+ * Fill a rectangle with a native host-order RGB565 color (0xRRRRRGGGGGGBBBBB).
+ */
+esp_err_t st7789_fill_rect(
+    int x,
+    int y,
+    int width,
+    int height,
+    uint16_t color_rgb565);
+
+/*
+ * Draw ASCII text using an embedded 5x7 bitmap font (no LVGL dependency).
+ * Supports '\n' line breaks and integer scale in [1..3].
+ */
+esp_err_t st7789_draw_text(
+    int x,
+    int y,
+    const char *text,
+    uint16_t fg_rgb565,
+    uint16_t bg_rgb565,
+    int scale);

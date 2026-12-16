@@ -31,14 +31,13 @@ idf_component_register(
 
     REQUIRES
         board
+        esp_adc
         esp_timer
         esp_partition
         esp_system
+        freertos
         heap
         st7789
-        lvgl_port
-        touch_input
-        controller_input
 )
 
 # GBADoom predates the C23 language mode used by current ESP-IDF toolchains.

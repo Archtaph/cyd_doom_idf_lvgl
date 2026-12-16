@@ -6,8 +6,6 @@ idf_component_register(
     INCLUDE_DIRS "."
     REQUIRES
         doom_port
-        launcher
-        sdcard
         freertos
         heap
         spi_flash
